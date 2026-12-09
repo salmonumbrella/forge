@@ -19,7 +19,12 @@ request metadata, comments, or review threads.
   and runs on pre-rebase SHAs are noise.
 - Runtime image publication belongs to the external release pipeline and only
   published releases may build release images. Do not add repository-owned image
-  publication or automatic PR/mainline container builds.
+  publication or automatic PR/mainline container builds. The repository only
+  declares the image: the `Dockerfile` and the `image` and `oci-<arch>` Bake
+  targets, which release tooling builds and publishes as
+  `ghcr.io/kenn-io/forge:<version>`. PR CI checks the Bake output; the image
+  build and startup smoke run on manual dispatch
+  (`.github/workflows/ci.yml::jobs.release_image`).
 - CI jobs use GitHub-hosted runners, including pull requests from forks,
   workflow validation, and scheduled Android builds. (`.github/workflows/`)
 - The `CI gate`, `Detect changed paths`, and `Sibling pins on main` jobs take

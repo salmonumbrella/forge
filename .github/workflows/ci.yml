@@ -43,6 +43,7 @@ jobs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.ci == 'true' }}
       e2e: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.e2e == 'true' || steps.filter.outputs.ci == 'true' }}
       docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docs == 'true' || steps.filter.outputs.ci == 'true' }}
+      image: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.image == 'true' || steps.filter.outputs.ci == 'true' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -100,6 +101,10 @@ jobs:
               - scripts/verify-docs-site.mjs
               - scripts/vercel-build-docs.sh
               - scripts/vercel-install-docs.sh
+            image:
+              - .dockerignore
+              - Dockerfile
+              - docker-bake.hcl
             ci:
               - .github/workflows/actions.lock
               - .github/workflows/ci.yml
@@ -1095,6 +1100,91 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
+
+  # Release images are published only by the external release pipeline. Pull
+  # requests check the Bake contract it builds from; the image build and
+  # startup smoke run on manual dispatch only.
+  release_image:
+    name: Release image contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: detect_changes
+    if: ${{ !cancelled() && (github.event_name == 'merge_group' || needs.detect_changes.outputs.image == 'true') }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release Bake targets
+        env:
+          VERSION: v1.2.3
+          OCI_VERSION: 1.2.3
+          COMMIT: 0123456789abcdef0123456789abcdef01234567
+          REVISION: 0123456789abcdef0123456789abcdef01234567
+          BUILD_DATE: "2026-01-02T03:04:05Z"
+          OCI_OUTPUT_DIR: /out
+        run: |
+          docker buildx bake --print oci > bake.json
+          for arch in amd64 arm64; do
+            jq -e --arg arch "$arch" '.target["oci-" + $arch]
+              | .platforms == ["linux/" + $arch]
+              and .dockerfile == "Dockerfile"
+              and .args.VERSION == "v1.2.3"
+              and .args.REVISION == env.COMMIT
+              and .args.BUILD_DATE == env.BUILD_DATE
+              and .labels["org.opencontainers.image.version"] == "1.2.3"
+              and .labels["org.opencontainers.image.revision"] == env.REVISION
+              and .labels["org.opencontainers.image.created"] == env.BUILD_DATE
+              and .labels["org.opencontainers.image.source"] == "https://github.com/kenn-io/forge"
+              and .output[0].type == "oci"
+              and .output[0].dest == "/out/" + $arch + ".oci.tar"' bake.json
+          done
+          docker buildx bake --print > default.json
+          jq -e '.group.default.targets == ["gitlab-fixture-runtime"]' default.json
+
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.66.0
+        if: github.event_name == 'workflow_dispatch'
+
+      - name: Build image and check version and user
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          kit-retry 3 5 docker buildx bake image --load --set image.tags=kenn-forge:smoke
+          docker run --rm kenn-forge:smoke version | grep -F 'kenn-forge dev'
+          test "$(docker run --rm --entrypoint id kenn-forge:smoke -u)" = 1000
+
+      - name: Serve the web UI and keep data across a restart
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          trap 'docker logs forge-smoke || true; docker rm -f forge-smoke >/dev/null 2>&1 || true; docker volume rm forge-smoke-home >/dev/null 2>&1 || true' EXIT
+          start() {
+            docker run -d --name forge-smoke -p 127.0.0.1:18091:8091 \
+              -v forge-smoke-home:/home/forge \
+              -e KENN_FORGE_ALLOWED_HOSTS=127.0.0.1:18091 \
+              kenn-forge:smoke
+            for _ in $(seq 60); do
+              # workflowretry: allow Poll the local service for readiness.
+              if curl -fsS http://127.0.0.1:18091/healthz >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          status() {
+            # workflowretry: allow Assert HTTP authentication status codes.
+            curl -s -o /dev/null -w '%{http_code}' "$@" http://127.0.0.1:18091/api/v1/settings
+          }
+          start
+          # workflowretry: allow Check that the embedded web UI is served.
+          page="$(curl -fsS http://127.0.0.1:18091/)"
+          grep -qiF '<!doctype html>' <<<"$page"
+          token="$(docker exec forge-smoke cat /home/forge/.kenn/forge/auth_token)"
+          test "$(status)" = 401
+          test "$(status -H "Authorization: Bearer $token")" = 200
+          docker rm -f forge-smoke
+          start
+          test "$(docker exec forge-smoke cat /home/forge/.kenn/forge/auth_token)" = "$token"
+          test "$(status -H "Authorization: Bearer $token")" = 200
 
   build-e2e:
     runs-on: ubuntu-latest
